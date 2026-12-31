@@ -25,7 +25,12 @@ def to_date(raw: str):
 def parse(html: str, hotel_id: str, page_num: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     results = []
-    for card in soup.select("li.review_list_new_item_block"):
+    cards = soup.select("li.review_list_new_item_block")
+    if not cards:
+        cards = soup.select('[data-testid="review-card"]')
+    if not cards:
+        cards = soup.select(".review_list_item, .c-review-block")
+    for card in cards:
         review_date, stay_date = "", ""
         for el in card.select("span.c-review-block__date"):
             value = text(el)
@@ -35,8 +40,13 @@ def parse(html: str, hotel_id: str, page_num: int) -> list[dict]:
                 stay_date = value
 
         parts = {}
-        for row in card.select("div.c-review__row"):
+        rows = card.select("div.c-review__row")
+        if not rows:
+            rows = card.select('[data-testid="review-positive"], [data-testid="review-negative"]')
+        for row in rows:
             body = text(row.select_one("span.c-review__body"))
+            if not body:
+                body = text(row.select_one('[data-testid="review-text"]'))
             if not body:
                 continue
             bad = "lalala" in row.get("class", []) or row.select_one(
@@ -44,8 +54,10 @@ def parse(html: str, hotel_id: str, page_num: int) -> list[dict]:
             parts["Disliked" if bad else "Liked"] = body
 
         user = text(card.select_one("span.bui-avatar-block__title"))
-        title = text(card.select_one("h3.c-review-block__title"))
-        rating = text(card.select_one("div.bui-review-score__badge"))
+        title = text(card.select_one("h3.c-review-block__title")) or text(
+            card.select_one('[data-testid="review-title"]'))
+        rating = text(card.select_one("div.bui-review-score__badge")) or text(
+            card.select_one('[data-testid="review-score"]'))
         nights = re.search(r"(\d+)\s+night", text(card.select_one("ul.c-review-block__stay-date")))
         if not (title or parts or rating):
             continue
@@ -84,16 +96,22 @@ async def fetch(browser, proxy_config, url: str) -> str:
             page = await context.new_page()
             await page.route("**/*.{png,jpg,jpeg,gif,webp,svg,css,woff,woff2,ttf}",
                              lambda route: route.abort())
-            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
             try:
                 await page.wait_for_selector("li.review_list_new_item_block",
                                              state="attached", timeout=15000)
             except Exception:
                 pass
             html = await page.content()
-            if "review_list_new_item_block" in html:
+            if parse(html, "", 0):
                 return html
-            Actor.log.warning(f"Lần {attempt}: chưa thấy review (độ dài HTML {len(html)})")
+            title = await page.title()
+            body = (await page.locator("body").inner_text(timeout=5000))[:500].replace("\n", " ")
+            status = response.status if response else "no response"
+            Actor.log.warning(
+                f"Lần {attempt}: chưa thấy review; HTTP {status}, title={title!r}, "
+                f"url={page.url!r}, HTML {len(html)} ký tự, body={body!r}"
+            )
         except Exception as e:
             Actor.log.warning(f"Lần {attempt}: {e}")
         finally:
