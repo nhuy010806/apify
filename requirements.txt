@@ -1,0 +1,2 @@
+apify>=2,<4
+beautifulsoup4<5
