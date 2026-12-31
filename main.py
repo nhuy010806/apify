@@ -1,4 +1,6 @@
 import asyncio
+import csv
+import io
 import json
 import re
 from datetime import datetime, timezone
@@ -12,31 +14,63 @@ READ_ALL = ('[data-testid="fr-read-all-reviews"], [data-testid="read-all-actiona
             '[data-testid="review-score-read-all"]')
 
 
-def to_row(card: dict, hotel_id: str, page_num: int) -> dict:
+COLUMNS = [
+    "likedText", "dislikedText", "reviewTitle", "travelerType", "userLocation", "userName",
+    "userAvatar", "rating", "propertyResponse", "checkInDate", "checkOutDate", "reviewDate",
+    "images", "id", "roomInfo", "numberOfNights", "reviewLanguage", "stayRoomId",
+    "helpfulVotes", "totalCategoryReviews", "hotelRatingScores", "hotelId",
+    "reviewsScoreFilter", "reviewPage", "startUrl", "hotelRatingLabel", "hotelRating",
+    "hotelReviews",
+]
+
+
+def photo_urls(card: dict) -> list:
+    urls = []
+    for photo in card.get("photos") or []:
+        sizes = photo.get("urls") or []
+        if sizes:
+            url = sizes[-1].get("url") or ""
+            urls.append("https://cf.bstatic.com" + url if url.startswith("/") else url)
+    return urls
+
+
+def to_row(card: dict, info: dict, page_num: int) -> dict:
     guest = card.get("guestDetails") or {}
     stay = card.get("bookingDetails") or {}
     body = card.get("textDetails") or {}
+    room = stay.get("roomType") or {}
     ts = card.get("reviewedDate")
-    parts = {}
-    if body.get("positiveText"):
-        parts["Liked"] = body["positiveText"]
-    if body.get("negativeText"):
-        parts["Disliked"] = body["negativeText"]
     return {
-        "id": card.get("reviewUrl"),
-        "hotelId": hotel_id,
-        "reviewPage": page_num,
-        "userName": guest.get("username"),
-        "userLocation": guest.get("countryName"),
-        "roomInfo": (stay.get("roomType") or {}).get("name"),
-        "stayDate": stay.get("checkinDate"),
-        "stayLength": stay.get("numNights"),
-        "reviewDate": datetime.fromtimestamp(ts, timezone.utc).date().isoformat() if ts else "",
+        "likedText": body.get("positiveText"),
+        "dislikedText": body.get("negativeText"),
         "reviewTitle": body.get("title"),
+        "travelerType": guest.get("guestTypeTranslation") or stay.get("customerType"),
+        "userLocation": guest.get("countryName"),
+        "userName": guest.get("username"),
+        "userAvatar": guest.get("avatarUrl"),
         "rating": card.get("reviewScore"),
-        "reviewTextParts": parts,
-        "customData": {},
+        "propertyResponse": (card.get("partnerReply") or {}).get("reply"),
+        "checkInDate": stay.get("checkinDate"),
+        "checkOutDate": stay.get("checkoutDate"),
+        "reviewDate": datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z") if ts else "",
+        "images": str(photo_urls(card)),
+        "id": card.get("reviewUrl"),
+        "roomInfo": room.get("name"),
+        "numberOfNights": stay.get("numNights"),
+        "reviewLanguage": body.get("lang"),
+        "stayRoomId": stay.get("roomId") or room.get("id"),
+        "helpfulVotes": card.get("helpfulVotesCount"),
+        "reviewPage": page_num,
+        **info,
     }
+
+
+def to_csv(rows: list) -> bytes:
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=COLUMNS)
+    writer.writeheader()
+    writer.writerows(rows)
+    return out.getvalue().encode("utf-8-sig")
 
 
 async def capture_request(browser, proxy_config, hotel_url: str, session: str):
@@ -101,12 +135,12 @@ async def main():
     async with Actor:
         cfg = await Actor.get_input() or {}
         hotel_url = cfg.get("hotelUrl", "https://www.booking.com/hotel/vn/rex-quang-binh-dong-hoi.html")
-        max_reviews = int(cfg.get("maxReviews", 50))
+        max_reviews = int(cfg.get("maxReviews", 3000))
         from_date = cfg.get("fromDate", "2023-01-01")
         hotel_id = "/".join(re.search(r"/hotel/([a-z]{2})/([^/.]+)", hotel_url).groups())
         proxy_config = await Actor.create_proxy_configuration(groups=["RESIDENTIAL"])
 
-        seen = set()
+        seen, all_rows = set(), []
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=False)
             captured = None
@@ -122,6 +156,12 @@ async def main():
             payload = json.loads(req.post_data)
             headers = {k: v for k, v in (await req.all_headers()).items()
                        if k == "content-type" or k.startswith(("x-", "apollographql"))}
+
+            page_rating = None
+            for block in await page.locator('script[type="application/ld+json"]').all_text_contents():
+                match = re.search(r'"ratingValue"\s*:\s*"?([\d.]+)', block)
+                if match:
+                    page_rating = match.group(1)
 
             skip, page_num = 0, 1
             while len(seen) < max_reviews:
@@ -142,13 +182,27 @@ async def main():
                     await Actor.set_value("SAMPLE", cards[0])
                     Actor.log.info(f"Booking báo có {data.get('reviewsCount')} review")
 
-                rows = [to_row(c, hotel_id, page_num) for c in cards]
+                scores = [{"name": x.get("translation"), "codeName": x.get("name"), "score": x.get("value")}
+                          for x in data.get("ratingScores") or []]
+                info = {
+                    "totalCategoryReviews": data.get("reviewsCount"),
+                    "hotelRatingScores": str(scores),
+                    "hotelId": payload["variables"]["input"].get("hotelId") or hotel_id,
+                    "reviewsScoreFilter": "ALL",
+                    "startUrl": hotel_url,
+                    "hotelRatingLabel": None,
+                    "hotelRating": page_rating,
+                    "hotelReviews": data.get("reviewsCount"),
+                }
+                rows = [to_row(c, info, page_num) for c in cards]
                 new = [r for r in rows if r["id"] not in seen]
                 if not new:
                     break
                 keep = [r for r in new if r["reviewDate"] >= from_date][:max_reviews - len(seen)]
                 if keep:
                     await Actor.push_data(keep)
+                    all_rows.extend(keep)
+                    await Actor.set_value("REVIEWS.csv", to_csv(all_rows), content_type="text/csv")
                     seen.update(r["id"] for r in keep)
                 Actor.log.info(f"Trang {page_num}: tổng {len(seen)} review")
                 if any(r["reviewDate"] < from_date for r in new):
