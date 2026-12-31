@@ -48,22 +48,42 @@ async def capture_request(browser, proxy_config, hotel_url: str, session: str):
         "password": u.password,
     })
     page = await context.new_page()
-    await page.route("**/*.{png,jpg,jpeg,gif,webp,woff,woff2,ttf}", lambda r: r.abort())
-    found = []
+    async def block_heavy(route):
+        if route.request.resource_type in ("image", "media", "font"):
+            await route.abort()
+        else:
+            await route.continue_()
+
+    await page.route("**/*", block_heavy)
+    found, operations = [], set()
 
     def on_request(req):
-        if "/dml/graphql" in req.url and '"ReviewList"' in (req.post_data or ""):
+        if "/dml/graphql" not in req.url:
+            return
+        body = req.post_data or ""
+        operations.update(re.findall(r'"operationName":\s*"(\w+)"', body))
+        if '"ReviewList"' in body:
             found.append(req)
 
     page.on("request", on_request)
     try:
         await page.goto(hotel_url + "#tab-reviews", wait_until="domcontentloaded", timeout=90000)
-        await page.wait_for_timeout(10000)
-        if not found:
-            await page.locator(READ_ALL).first.click(timeout=20000)
-            await page.wait_for_timeout(8000)
     except Exception as e:
         Actor.log.warning(f"Lỗi khi mở trang: {e}")
+
+    # Chờ tối đa khoảng 60 giây; bấm nút lại nếu request chưa xuất hiện
+    for second in range(60):
+        if found:
+            break
+        if second in (8, 25, 42):
+            try:
+                await page.locator(READ_ALL).first.click(timeout=5000)
+            except Exception as e:
+                Actor.log.info(f"Bấm nút review: {str(e).splitlines()[0]}")
+        await page.wait_for_timeout(1000)
+
+    if not found:
+        Actor.log.warning(f"Các request GraphQL đã thấy: {sorted(operations)}")
 
     if found:
         return context, page, found[-1]
