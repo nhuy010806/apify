@@ -25,12 +25,7 @@ def to_date(raw: str):
 def parse(html: str, hotel_id: str, page_num: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     results = []
-    cards = soup.select("li.review_list_new_item_block")
-    if not cards:
-        cards = soup.select('[data-testid="review-card"]')
-    if not cards:
-        cards = soup.select(".review_list_item, .c-review-block")
-    for card in cards:
+    for card in soup.select("li.review_list_new_item_block"):
         review_date, stay_date = "", ""
         for el in card.select("span.c-review-block__date"):
             value = text(el)
@@ -40,13 +35,8 @@ def parse(html: str, hotel_id: str, page_num: int) -> list[dict]:
                 stay_date = value
 
         parts = {}
-        rows = card.select("div.c-review__row")
-        if not rows:
-            rows = card.select('[data-testid="review-positive"], [data-testid="review-negative"]')
-        for row in rows:
+        for row in card.select("div.c-review__row"):
             body = text(row.select_one("span.c-review__body"))
-            if not body:
-                body = text(row.select_one('[data-testid="review-text"]'))
             if not body:
                 continue
             bad = "lalala" in row.get("class", []) or row.select_one(
@@ -54,10 +44,8 @@ def parse(html: str, hotel_id: str, page_num: int) -> list[dict]:
             parts["Disliked" if bad else "Liked"] = body
 
         user = text(card.select_one("span.bui-avatar-block__title"))
-        title = text(card.select_one("h3.c-review-block__title")) or text(
-            card.select_one('[data-testid="review-title"]'))
-        rating = text(card.select_one("div.bui-review-score__badge")) or text(
-            card.select_one('[data-testid="review-score"]'))
+        title = text(card.select_one("h3.c-review-block__title"))
+        rating = text(card.select_one("div.bui-review-score__badge"))
         nights = re.search(r"(\d+)\s+night", text(card.select_one("ul.c-review-block__stay-date")))
         if not (title or parts or rating):
             continue
@@ -96,22 +84,16 @@ async def fetch(browser, proxy_config, url: str) -> str:
             page = await context.new_page()
             await page.route("**/*.{png,jpg,jpeg,gif,webp,svg,css,woff,woff2,ttf}",
                              lambda route: route.abort())
-            response = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
             try:
                 await page.wait_for_selector("li.review_list_new_item_block",
                                              state="attached", timeout=15000)
             except Exception:
                 pass
             html = await page.content()
-            if parse(html, "", 0):
+            if "review_list_new_item_block" in html:
                 return html
-            title = await page.title()
-            body = (await page.locator("body").inner_text(timeout=5000))[:500].replace("\n", " ")
-            status = response.status if response else "no response"
-            Actor.log.warning(
-                f"Lần {attempt}: chưa thấy review; HTTP {status}, title={title!r}, "
-                f"url={page.url!r}, HTML {len(html)} ký tự, body={body!r}"
-            )
+            Actor.log.warning(f"Lần {attempt}: chưa thấy review (độ dài HTML {len(html)})")
         except Exception as e:
             Actor.log.warning(f"Lần {attempt}: {e}")
         finally:
@@ -140,6 +122,13 @@ async def main():
                 new = [r for r in reviews if r["id"] not in seen]
                 if not new:
                     await Actor.set_value("DEBUG", html or "no html", content_type="text/html")
+                    soup = BeautifulSoup(html, "html.parser")
+                    Actor.log.info(f"TITLE: {text(soup.title)}")
+                    link = soup.select_one("link[rel=canonical]")
+                    Actor.log.info(f"URL: {link.get('href') if link else None}")
+                    ids = sorted({e["data-testid"] for e in soup.select("[data-testid]")
+                                  if "review" in e["data-testid"].lower()})
+                    Actor.log.info(f"TESTIDS: {ids}")
                     Actor.log.warning("Không có review mới. Xem file DEBUG trong Key-value store.")
                     break
 
