@@ -141,6 +141,7 @@ async def main():
         proxy_config = await Actor.create_proxy_configuration(groups=["RESIDENTIAL"])
 
         seen, all_rows = set(), []
+        visited = set()  # mọi review đã đọc, kể cả review bị bỏ
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=False)
             captured = None
@@ -195,10 +196,15 @@ async def main():
                     "hotelReviews": data.get("reviewsCount"),
                 }
                 rows = [to_row(c, info, page_num) for c in cards]
-                new = [r for r in rows if r["id"] not in seen]
+                new = [r for r in rows if r["id"] not in visited]
                 if not new:
                     break
-                keep = [r for r in new if r["reviewDate"] >= from_date][:max_reviews - len(seen)]
+                visited.update(r["id"] for r in new)
+                # Bỏ review không có cả phần khen lẫn phần chê
+                keep = [r for r in new
+                        if r["reviewDate"] >= from_date
+                        and ((r["likedText"] or "").strip() or (r["dislikedText"] or "").strip())
+                        ][:max_reviews - len(seen)]
                 if keep:
                     await Actor.push_data(keep)
                     all_rows.extend(keep)
