@@ -1,104 +1,80 @@
 import asyncio
-import hashlib
+import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 from apify import Actor
-from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
 
-ROWS = 25
+LIMIT = 25
+READ_ALL = ('[data-testid="fr-read-all-reviews"], [data-testid="read-all-actionable"], '
+            '[data-testid="review-score-read-all"]')
 
 
-def text(el) -> str:
-    return re.sub(r"\s+", " ", el.get_text(" ", strip=True)) if el else ""
+def to_row(card: dict, hotel_id: str, page_num: int) -> dict:
+    guest = card.get("guestDetails") or {}
+    stay = card.get("bookingDetails") or {}
+    body = card.get("textDetails") or {}
+    ts = card.get("reviewedDate")
+    parts = {}
+    if body.get("positiveText"):
+        parts["Liked"] = body["positiveText"]
+    if body.get("negativeText"):
+        parts["Disliked"] = body["negativeText"]
+    return {
+        "id": card.get("reviewUrl"),
+        "hotelId": hotel_id,
+        "reviewPage": page_num,
+        "userName": guest.get("username"),
+        "userLocation": guest.get("countryName"),
+        "roomInfo": (stay.get("roomType") or {}).get("name"),
+        "stayDate": stay.get("checkinDate"),
+        "stayLength": stay.get("numNights"),
+        "reviewDate": datetime.fromtimestamp(ts, timezone.utc).date().isoformat() if ts else "",
+        "reviewTitle": body.get("title"),
+        "rating": card.get("reviewScore"),
+        "reviewTextParts": parts,
+        "customData": {},
+    }
 
 
-def to_date(raw: str):
+async def capture_request(browser, proxy_config, hotel_url: str, session: str):
+    """Mở trang khách sạn, bắt lại request ReviewList mà trang tự gửi."""
+    u = urlparse(await proxy_config.new_url(session_id=session))
+    context = await browser.new_context(locale="en-GB", viewport={"width": 1366, "height": 900}, proxy={
+        "server": f"{u.scheme}://{u.hostname}:{u.port}",
+        "username": u.username,
+        "password": u.password,
+    })
+    page = await context.new_page()
+    await page.route("**/*.{png,jpg,jpeg,gif,webp,woff,woff2,ttf}", lambda r: r.abort())
+    found = []
+
+    def on_request(req):
+        if "/dml/graphql" in req.url and '"ReviewList"' in (req.post_data or ""):
+            found.append(req)
+
+    page.on("request", on_request)
     try:
-        return datetime.strptime(raw, "%d %B %Y").date().isoformat()
-    except ValueError:
-        return None
+        await page.goto(hotel_url + "#tab-reviews", wait_until="domcontentloaded", timeout=90000)
+        await page.wait_for_timeout(10000)
+        if not found:
+            await page.locator(READ_ALL).first.click(timeout=20000)
+            await page.wait_for_timeout(8000)
+    except Exception as e:
+        Actor.log.warning(f"Lỗi khi mở trang: {e}")
 
+    if found:
+        return context, page, found[-1]
 
-def parse(html: str, hotel_id: str, page_num: int) -> list[dict]:
-    soup = BeautifulSoup(html, "html.parser")
-    results = []
-    for card in soup.select("li.review_list_new_item_block"):
-        review_date, stay_date = "", ""
-        for el in card.select("span.c-review-block__date"):
-            value = text(el)
-            if value.lower().startswith("reviewed"):
-                review_date = re.sub(r"^Reviewed:?\s*", "", value, flags=re.I)
-            else:
-                stay_date = value
-
-        parts = {}
-        for row in card.select("div.c-review__row"):
-            body = text(row.select_one("span.c-review__body"))
-            if not body:
-                continue
-            bad = "lalala" in row.get("class", []) or row.select_one(
-                ".c-review__prefix--color-red, svg.-iconset-review_poor")
-            parts["Disliked" if bad else "Liked"] = body
-
-        user = text(card.select_one("span.bui-avatar-block__title"))
-        title = text(card.select_one("h3.c-review-block__title"))
-        rating = text(card.select_one("div.bui-review-score__badge"))
-        nights = re.search(r"(\d+)\s+night", text(card.select_one("ul.c-review-block__stay-date")))
-        if not (title or parts or rating):
-            continue
-
-        raw = f"{hotel_id}|{user}|{review_date}|{title}|{parts}"
-        results.append({
-            "id": hashlib.sha1(raw.encode()).hexdigest()[:16],
-            "hotelId": hotel_id,
-            "reviewPage": page_num,
-            "userName": user,
-            "userLocation": text(card.select_one("span.bui-avatar-block__subtitle")),
-            "roomInfo": text(card.select_one("div.bui-list__body")),
-            "stayDate": stay_date,
-            "stayLength": int(nights.group(1)) if nights else None,
-            "reviewDate": to_date(review_date) or review_date,
-            "reviewTitle": title,
-            "rating": rating,
-            "reviewTextParts": parts,
-            "customData": {},
-        })
-    return results
-
-
-async def fetch(browser, proxy_config, url: str) -> str:
-    """Tải một trang, tối đa 3 lần, mỗi lần một IP residential mới."""
-    html = ""
-    for attempt in range(1, 4):
-        proxy_url = await proxy_config.new_url()
-        u = urlparse(proxy_url)
-        context = await browser.new_context(locale="en-GB", proxy={
-            "server": f"{u.scheme}://{u.hostname}:{u.port}",
-            "username": u.username,
-            "password": u.password,
-        })
-        try:
-            page = await context.new_page()
-            await page.route("**/*.{png,jpg,jpeg,gif,webp,svg,css,woff,woff2,ttf}",
-                             lambda route: route.abort())
-            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            try:
-                await page.wait_for_selector("li.review_list_new_item_block",
-                                             state="attached", timeout=15000)
-            except Exception:
-                pass
-            html = await page.content()
-            if "review_list_new_item_block" in html:
-                return html
-            Actor.log.warning(f"Lần {attempt}: chưa thấy review (độ dài HTML {len(html)})")
-        except Exception as e:
-            Actor.log.warning(f"Lần {attempt}: {e}")
-        finally:
-            await context.close()
-    return html
+    try:
+        Actor.log.warning(f"Không bắt được ReviewList. TITLE: {await page.title()} | URL: {page.url}")
+        await Actor.set_value("DEBUG", await page.content(), content_type="text/html")
+    except Exception as e:
+        Actor.log.warning(f"Không lưu được DEBUG: {e}")
+    await context.close()
+    return None
 
 
 async def main():
@@ -107,31 +83,49 @@ async def main():
         hotel_url = cfg.get("hotelUrl", "https://www.booking.com/hotel/vn/rex-quang-binh-dong-hoi.html")
         max_reviews = int(cfg.get("maxReviews", 50))
         from_date = cfg.get("fromDate", "2023-01-01")
-
-        cc1, pagename = re.search(r"/hotel/([a-z]{2})/([^/.]+)", hotel_url).groups()
+        hotel_id = "/".join(re.search(r"/hotel/([a-z]{2})/([^/.]+)", hotel_url).groups())
         proxy_config = await Actor.create_proxy_configuration(groups=["RESIDENTIAL"])
 
-        seen, offset, page_num = set(), 0, 1
+        seen = set()
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            while len(seen) < max_reviews:
-                url = ("https://www.booking.com/reviewlist.en-gb.html"
-                       f"?cc1={cc1}&pagename={pagename}&rows={ROWS}&offset={offset}&sort=f_recent_desc")
-                html = await fetch(browser, proxy_config, url)
-                reviews = parse(html, f"{cc1}/{pagename}", page_num)
-                new = [r for r in reviews if r["id"] not in seen]
-                if not new:
-                    await Actor.set_value("DEBUG", html or "no html", content_type="text/html")
-                    soup = BeautifulSoup(html, "html.parser")
-                    Actor.log.info(f"TITLE: {text(soup.title)}")
-                    link = soup.select_one("link[rel=canonical]")
-                    Actor.log.info(f"URL: {link.get('href') if link else None}")
-                    ids = sorted({e["data-testid"] for e in soup.select("[data-testid]")
-                                  if "review" in e["data-testid"].lower()})
-                    Actor.log.info(f"TESTIDS: {ids}")
-                    Actor.log.warning("Không có review mới. Xem file DEBUG trong Key-value store.")
+            browser = await p.chromium.launch(headless=False)
+            captured = None
+            for attempt in range(1, 4):
+                captured = await capture_request(browser, proxy_config, hotel_url, f"s{attempt}")
+                if captured:
                     break
+            if not captured:
+                await Actor.fail(status_message="Không bắt được request ReviewList")
+                return
 
+            _, page, req = captured
+            payload = json.loads(req.post_data)
+            headers = {k: v for k, v in (await req.all_headers()).items()
+                       if k == "content-type" or k.startswith(("x-", "apollographql"))}
+
+            skip, page_num = 0, 1
+            while len(seen) < max_reviews:
+                payload["variables"]["input"].update(skip=skip, limit=LIMIT, sorter="NEWEST_FIRST")
+                result = await page.evaluate(
+                    """async ([url, headers, body]) => {
+                        const r = await fetch(url, {method: "POST", headers, body, credentials: "include"});
+                        return {status: r.status, text: await r.text()};
+                    }""",
+                    [req.url, headers, json.dumps(payload)])
+                try:
+                    data = json.loads(result["text"])["data"]["reviewListFrontend"]
+                    cards = data["reviewCard"]
+                except (ValueError, KeyError, TypeError):
+                    Actor.log.warning(f"Phản hồi lạ (HTTP {result['status']}): {result['text'][:500]}")
+                    break
+                if page_num == 1 and cards:
+                    await Actor.set_value("SAMPLE", cards[0])
+                    Actor.log.info(f"Booking báo có {data.get('reviewsCount')} review")
+
+                rows = [to_row(c, hotel_id, page_num) for c in cards]
+                new = [r for r in rows if r["id"] not in seen]
+                if not new:
+                    break
                 keep = [r for r in new if r["reviewDate"] >= from_date][:max_reviews - len(seen)]
                 if keep:
                     await Actor.push_data(keep)
@@ -139,8 +133,9 @@ async def main():
                 Actor.log.info(f"Trang {page_num}: tổng {len(seen)} review")
                 if any(r["reviewDate"] < from_date for r in new):
                     break
-                offset += ROWS
+                skip += LIMIT
                 page_num += 1
+                await page.wait_for_timeout(1500)
             await browser.close()
 
         if not seen:
