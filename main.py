@@ -24,12 +24,23 @@ COLUMNS = [
 ]
 
 
+# Nhãn theo điểm, dùng khi khách không viết tiêu đề
+SCORE_LABELS = {1: "Bad", 2: "Very poor", 3: "Poor", 4: "Disappointing", 5: "Passable",
+                6: "Pleasant", 7: "Good", 8: "Very good", 9: "Superb", 10: "Exceptional"}
+
+
+def clean_score(value):
+    """Ghi 9.0 thành 9 như file mẫu."""
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
 def photo_urls(card: dict) -> list:
     urls = []
     for photo in card.get("photos") or []:
         sizes = photo.get("urls") or []
         if sizes:
             url = sizes[-1].get("url") or ""
+            url = re.sub(r"/(square|max)[0-9x]+/", "/max1280x900/", url)
             urls.append("https://cf.bstatic.com" + url if url.startswith("/") else url)
     return urls
 
@@ -43,12 +54,13 @@ def to_row(card: dict, info: dict, page_num: int) -> dict:
     return {
         "likedText": body.get("positiveText"),
         "dislikedText": body.get("negativeText"),
-        "reviewTitle": body.get("title"),
-        "travelerType": guest.get("guestTypeTranslation") or stay.get("customerType"),
+        "reviewTitle": body.get("title") or SCORE_LABELS.get(clean_score(card.get("reviewScore"))),
+        "travelerType": (guest.get("guestTypeTranslation") or stay.get("customerType") or "")
+                        .replace("Solo traveller", "Solo traveler"),
         "userLocation": guest.get("countryName"),
         "userName": guest.get("username"),
         "userAvatar": guest.get("avatarUrl"),
-        "rating": card.get("reviewScore"),
+        "rating": clean_score(card.get("reviewScore")),
         "propertyResponse": (card.get("partnerReply") or {}).get("reply"),
         "checkInDate": stay.get("checkinDate"),
         "checkOutDate": stay.get("checkoutDate"),
@@ -59,7 +71,7 @@ def to_row(card: dict, info: dict, page_num: int) -> dict:
         "numberOfNights": stay.get("numNights"),
         "reviewLanguage": body.get("lang"),
         "stayRoomId": stay.get("roomId") or room.get("id"),
-        "helpfulVotes": card.get("helpfulVotesCount"),
+        "helpfulVotes": float(card.get("helpfulVotesCount") or 0),
         "reviewPage": page_num,
         **info,
     }
@@ -137,6 +149,9 @@ async def main():
         hotel_url = cfg.get("hotelUrl", "https://www.booking.com/hotel/vn/rex-quang-binh-dong-hoi.html")
         max_reviews = int(cfg.get("maxReviews", 3000))
         from_date = cfg.get("fromDate", "2023-01-01")
+        start_url = hotel_url.strip()  # giữ link gốc cho cột startUrl
+        # Bỏ mã ngôn ngữ và phần đuôi theo dõi trong link
+        hotel_url = re.sub(r"(\.[a-z]{2}(-[a-z]{2})?)?\.html.*$", ".html", hotel_url.strip())
         hotel_id = "/".join(re.search(r"/hotel/([a-z]{2})/([^/.]+)", hotel_url).groups())
         proxy_config = await Actor.create_proxy_configuration(groups=["RESIDENTIAL"])
 
@@ -190,7 +205,7 @@ async def main():
                     "hotelRatingScores": str(scores),
                     "hotelId": payload["variables"]["input"].get("hotelId") or hotel_id,
                     "reviewsScoreFilter": "ALL",
-                    "startUrl": hotel_url,
+                    "startUrl": start_url,
                     "hotelRatingLabel": None,
                     "hotelRating": page_rating,
                     "hotelReviews": data.get("reviewsCount"),
